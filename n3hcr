@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# n3hcr - Abre el menú HCR / BHTTP Custom de N3N3
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SELF_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+for d in "$SELF_DIR" "/opt/n3n3-hcr" "/root/HCR-N3N3"; do
+  if [[ -f "$d/Modulos/n3n3_bhttp_custom" ]]; then
+    exec bash "$d/Modulos/n3n3_bhttp_custom" "$@"
+  fi
+done
+
+echo "n3hcr: no se encontró Modulos/n3n3_bhttp_custom." >&2
+echo "Instalá con: curl -fsSL https://raw.githubusercontent.com/zuri360/HCR-N3N3/main/install.sh | bash" >&2
+exit 1

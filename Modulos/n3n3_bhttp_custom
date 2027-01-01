@@ -1,0 +1,979 @@
+#!/usr/bin/env bash
+# N3N3_BHTTP_CUSTOM_HCR_V694: motor HCR opcional y aislado para HTTP Custom.
+# N3N3_BHTTP_CUSTOM_OPTIMIZED_TURBO_V699: perfil híbrido y alta concurrencia.
+# No reemplaza N3BHTTP, Proxy Claro ni UDP Gateway.
+set -u -o pipefail
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+
+# BEGIN_CLARO_UI_V117
+# BEGIN N3N3_CLARO_UI_V117
+# Visual only; embeddable Bash, no installation dependency or global shell option.
+# API: clui_geometry sets CLUI_INNER (text) / CLUI_OUTER (full border, <=96).
+# clui_header TITLE [SUBTITLE] opens a box, prints its title, then a separator.
+# clui_line TEXT [left|center] [COLOR] wraps words and ANSI safely inside the box.
+# clui_pair LEFT RIGHT uses two columns only when both complete values fit.
+# clui_option NUMBER LABEL returns a colored option without a final newline.
+# clui_progress DONE TOTAL LABEL prints a complete box for an actual stage.
+# clui_notice TYPE TEXT prints wrapped text; ERROR goes to stderr. No cursor moves.
+# Colors: white/cyan/blue/green/yellow/red/title, or an ANSI SGR string.
+# Existing literal \\033, \\e and \\x1b SGR escapes are accepted alongside real ANSI.
+CLUI_RESET=$'\033[0m'
+CLUI_BLUE=$'\033[1;34m'
+CLUI_CYAN=$'\033[1;36m'
+CLUI_WHITE=$'\033[1;37m'
+CLUI_GREEN=$'\033[1;32m'
+CLUI_YELLOW=$'\033[1;33m'
+CLUI_RED=$'\033[1;31m'
+CLUI_TITLE=$'\033[44;1;37m'
+
+clui_geometry() {
+    local cols="${COLUMNS:-}" tty_cols=""
+    # An explicit COLUMNS also permits deterministic non-TTY rendering/tests.
+    if [[ ! "$cols" =~ ^[0-9]{1,5}$ ]] || (( 10#$cols == 0 )); then
+        if [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+            tty_cols=$(tput cols 2>/dev/null) || tty_cols=""
+        fi
+        cols="${tty_cols:-80}"
+    fi
+    [[ "$cols" =~ ^[0-9]{1,5}$ ]] || cols=80
+    cols=$((10#$cols))
+    (( cols > 1 )) || cols=2
+    CLUI_OUTER=$((cols - 1))
+    (( CLUI_OUTER <= 96 )) || CLUI_OUTER=96
+    CLUI_INNER=$((CLUI_OUTER - 4))
+    CLUI_PLAIN=0
+    if (( CLUI_INNER < 2 )); then
+        CLUI_PLAIN=1
+        CLUI_INNER=$CLUI_OUTER
+    fi
+    return 0
+}
+
+clui__normalize() {
+    CLUI_TEXT="${1-}"
+    CLUI_TEXT=${CLUI_TEXT//\\033\[/$'\033['}
+    CLUI_TEXT=${CLUI_TEXT//\\x1b\[/$'\033['}
+    CLUI_TEXT=${CLUI_TEXT//\\x1B\[/$'\033['}
+    CLUI_TEXT=${CLUI_TEXT//\\e\[/$'\033['}
+    CLUI_TEXT=${CLUI_TEXT//$'\t'/    }
+}
+
+clui__char_width() {
+    local ch="$1" cp=0
+    printf -v cp '%d' "'$ch"
+    CLUI_CHAR_WIDTH=1
+    # Zero-width controls/combining marks and common wide Unicode ranges.
+    if (( cp < 32 || (cp >= 127 && cp < 160) ||
+          (cp >= 0x0300 && cp <= 0x036f) ||
+          (cp >= 0x1ab0 && cp <= 0x1aff) ||
+          (cp >= 0x1dc0 && cp <= 0x1dff) ||
+          (cp >= 0x200b && cp <= 0x200f) ||
+          (cp >= 0x202a && cp <= 0x202e) ||
+          (cp >= 0x2060 && cp <= 0x206f) ||
+          (cp >= 0x20d0 && cp <= 0x20ff) ||
+          (cp >= 0xfe00 && cp <= 0xfe0f) ||
+          (cp >= 0xfe20 && cp <= 0xfe2f) || cp == 0xfeff ||
+          (cp >= 0xe0100 && cp <= 0xe01ef) )); then
+        CLUI_CHAR_WIDTH=0
+    elif (( (cp >= 0x1100 && cp <= 0x115f) || cp == 0x2329 || cp == 0x232a ||
+            (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f) ||
+            (cp >= 0xac00 && cp <= 0xd7a3) ||
+            (cp >= 0xf900 && cp <= 0xfaff) ||
+            (cp >= 0xfe10 && cp <= 0xfe19) ||
+            (cp >= 0xfe30 && cp <= 0xfe6f) ||
+            (cp >= 0xff00 && cp <= 0xff60) ||
+            (cp >= 0xffe0 && cp <= 0xffe6) ||
+            (cp >= 0x1f300 && cp <= 0x1faff) ||
+            (cp >= 0x20000 && cp <= 0x3fffd) )); then
+        CLUI_CHAR_WIDTH=2
+    fi
+    return 0
+}
+
+clui__tokens() {
+    local text ch seq end pos=0 count=0 len=0
+    local LC_ALL=C.UTF-8
+    clui__normalize "${1-}"
+    text=$CLUI_TEXT
+    len=${#text}
+    CLUI_TOKENS=()
+    CLUI_TOKEN_WIDTHS=()
+    while (( pos < len )); do
+        ch=${text:pos:1}
+        if [[ "$ch" == $'\033' ]]; then
+            seq="$ch"
+            pos=$((pos + 1))
+            if [[ "${text:pos:1}" == '[' ]]; then
+                seq+='['
+                pos=$((pos + 1))
+                while (( pos < len )); do
+                    ch=${text:pos:1}; seq+="$ch"; pos=$((pos + 1))
+                    [[ "$ch" == [@-~] ]] && break
+                done
+                # Preserve complete color sequences only, never cursor controls.
+                if [[ "$seq" =~ ^$'\033'\[[0-9\;:]*m$ ]]; then
+                    CLUI_TOKENS[count]=$seq
+                    CLUI_TOKEN_WIDTHS[count]=0
+                    count=$((count + 1))
+                fi
+            elif [[ "${text:pos:1}" == ']' ]]; then
+                pos=$((pos + 1))
+                while (( pos < len )); do
+                    ch=${text:pos:1}; pos=$((pos + 1))
+                    [[ "$ch" == $'\007' ]] && break
+                    if [[ "$ch" == $'\033' && "${text:pos:1}" == '\' ]]; then
+                        pos=$((pos + 1)); break
+                    fi
+                done
+            else
+                (( pos >= len )) || pos=$((pos + 1))
+            fi
+            continue
+        fi
+        pos=$((pos + 1))
+        if [[ "$ch" == $'\n' ]]; then
+            CLUI_TOKENS[count]=$ch
+            CLUI_TOKEN_WIDTHS[count]=-1
+        else
+            clui__char_width "$ch"
+            # Discard nonprinting controls, retain Unicode combining marks.
+            if [[ "$ch" == [[:cntrl:]] ]]; then continue; fi
+            CLUI_TOKENS[count]=$ch
+            CLUI_TOKEN_WIDTHS[count]=$CLUI_CHAR_WIDTH
+        fi
+        count=$((count + 1))
+    done
+    return 0
+}
+
+clui_width() {
+    local width=0 maximum=0 w
+    clui__tokens "${1-}"
+    for w in "${CLUI_TOKEN_WIDTHS[@]}"; do
+        if (( w < 0 )); then
+            (( width <= maximum )) || maximum=$width
+            width=0
+        else
+            width=$((width + w))
+        fi
+    done
+    (( width <= maximum )) || maximum=$width
+    printf '%s' "$maximum"
+}
+
+clui__color() {
+    case "${1:-white}" in
+        blue|BLUE) CLUI_COLOR=$CLUI_BLUE ;;
+        cyan|CYAN|INFO) CLUI_COLOR=$CLUI_CYAN ;;
+        green|GREEN|SUCCESS|EXIT) CLUI_COLOR=$CLUI_GREEN ;;
+        yellow|YELLOW|WARN|PROMPT) CLUI_COLOR=$CLUI_YELLOW ;;
+        red|RED|ERROR) CLUI_COLOR=$CLUI_RED ;;
+        title|TITLE) CLUI_COLOR=$CLUI_TITLE ;;
+        white|WHITE|'') CLUI_COLOR=$CLUI_WHITE ;;
+        *) clui__normalize "$1"; CLUI_COLOR=$CLUI_TEXT ;;
+    esac
+}
+
+clui__repeat() {
+    local char="$1" count="$2" out="" i
+    for ((i=0; i<count; i++)); do out+="$char"; done
+    printf '%s' "$out"
+}
+
+clui__rule() {
+    local left="$1" right="$2"
+    (( ${CLUI_PLAIN:-0} == 0 )) || return 0
+    printf '%s%s%s%s%s\n' "$CLUI_BLUE" "$left" \
+        "$(clui__repeat '═' "$((CLUI_INNER + 2))")" "$right" "$CLUI_RESET"
+}
+
+clui__emit() {
+    local text="$1" width="$2" align="$3" color="$4" left=0 right
+    (( width <= CLUI_INNER )) || width=$CLUI_INNER
+    [[ "$align" != center ]] || left=$(((CLUI_INNER - width) / 2))
+    right=$((CLUI_INNER - width - left))
+    if (( ${CLUI_PLAIN:-0} )); then
+        printf '%s%s%s\n' "$color" "$text" "$CLUI_RESET"
+    else
+        printf '%s║%s %*s%s%s%*s %s║%s\n' \
+            "$CLUI_BLUE" "$color" "$left" '' "$text" "$color" "$right" '' "${CLUI_RESET}${CLUI_BLUE}" "$CLUI_RESET"
+    fi
+}
+
+clui__wrap() {
+    local text="$1" align="${2:-left}" color="$3"
+    local i=0 n=0 j end next start width w last_space raw active='' prefix token
+    clui__tokens "$text"
+    n=${#CLUI_TOKENS[@]}
+    if (( n == 0 )); then clui__emit '' 0 "$align" "$color"; return 0; fi
+    while (( i < n )); do
+        start=$i; end=$i; width=0; last_space=-1
+        while (( end < n )); do
+            w=${CLUI_TOKEN_WIDTHS[end]}
+            (( w >= 0 )) || break
+            (( width + w <= CLUI_INNER )) || break
+            [[ "${CLUI_TOKENS[end]}" != ' ' ]] || last_space=$end
+            width=$((width + w)); end=$((end + 1))
+        done
+        next=$end
+        if (( end < n )); then
+            if (( CLUI_TOKEN_WIDTHS[end] < 0 )); then
+                next=$((end + 1))
+            elif (( last_space > start )); then
+                end=$last_space; next=$((last_space + 1))
+            elif (( end == start )); then
+                # Extremely small terminal: do not overflow with a wide glyph.
+                clui__emit '?' 1 "$align" "$color"
+                i=$((i + 1)); continue
+            fi
+        fi
+        while (( end > start )) && [[ "${CLUI_TOKENS[end-1]}" == ' ' ]]; do
+            end=$((end - 1))
+        done
+        prefix=$active; raw=''; width=0
+        for ((j=start; j<next; j++)); do
+            token=${CLUI_TOKENS[j]}
+            w=${CLUI_TOKEN_WIDTHS[j]}
+            if [[ "$token" == $'\033['*m ]]; then
+                case "$token" in
+                    $'\033[m'|$'\033[0m') active='' ;;
+                    *) active+="$token" ;;
+                esac
+            fi
+            if (( j < end )); then
+                raw+="$token"
+                (( w < 0 )) || width=$((width + w))
+            fi
+        done
+        clui__emit "$prefix$raw" "$width" "$align" "$color"
+        i=$next
+        # Trim indentation only at automatic continuation boundaries.
+        if (( i > 0 && i < n && CLUI_TOKEN_WIDTHS[i-1] >= 0 )); then
+            while (( i < n )) && [[ "${CLUI_TOKENS[i]}" == ' ' ]]; do i=$((i + 1)); done
+        fi
+    done
+    return 0
+}
+
+clui_line() {
+    [[ -n "${CLUI_INNER:-}" ]] || clui_geometry
+    clui__color "${3:-white}"
+    clui__wrap "${1-}" "${2:-left}" "$CLUI_COLOR"
+}
+
+clui_header() {
+    clui_geometry
+    clui__rule '╔' '╗'
+    clui_line "${1-}" center title
+    [[ -z "${2:-}" ]] || clui_line "$2" center cyan
+    clui_separator
+}
+
+clui_separator() {
+    [[ -n "${CLUI_INNER:-}" ]] || clui_geometry
+    clui__rule '╠' '╣'
+}
+
+clui_footer() {
+    [[ -n "${CLUI_INNER:-}" ]] || clui_geometry
+    clui__rule '╚' '╝'
+}
+
+clui_pair() {
+    local left="${1-}" right="${2-}" lw rw half padding
+    [[ -n "${CLUI_INNER:-}" ]] || clui_geometry
+    lw=$(clui_width "$left"); rw=$(clui_width "$right")
+    half=$(((CLUI_INNER - 3) / 2))
+    if [[ -n "$left" && -n "$right" && "$left" != *$'\n'* && "$right" != *$'\n'* ]] &&
+       (( CLUI_INNER >= 68 && lw <= half && rw <= CLUI_INNER - half - 3 )); then
+        padding=$((half - lw + 3))
+        clui_line "$left$(clui__repeat ' ' "$padding")$right" left cyan
+    else
+        [[ -z "$left" ]] || clui_line "$left" left cyan
+        [[ -z "$right" ]] || clui_line "$right" left cyan
+    fi
+    return 0
+}
+
+clui_option() {
+    local color="$CLUI_CYAN"
+    [[ "${2-}" != DESINSTALAR* ]] || color=$CLUI_RED
+    printf '%s[%s]%s %s%s%s' "$CLUI_CYAN" "${1-}" "$CLUI_RESET" "$color" "${2-}" "$CLUI_RESET"
+}
+
+clui_progress() {
+    local done="${1:-0}" total="${2:-1}" label="${3:-Instalacion}" percent cells filled empty bar
+    [[ "$done" =~ ^[0-9]{1,7}$ ]] || done=0
+    [[ "$total" =~ ^[0-9]{1,7}$ ]] || total=1
+    done=$((10#$done)); total=$((10#$total))
+    (( total > 0 )) || total=1
+    (( done <= total )) || done=$total
+    percent=$((done * 100 / total))
+    clui_geometry
+    cells=$((CLUI_INNER - 9))
+    (( cells <= 38 )) || cells=38
+    (( cells > 0 )) || cells=1
+    filled=$((done * cells / total)); empty=$((cells - filled))
+    bar="${CLUI_GREEN}$(clui__repeat '|' "$filled")${CLUI_BLUE}$(clui__repeat '.' "$empty")${CLUI_RESET}"
+    clui__rule '╔' '╗'
+    clui_line "$label ($done/$total)" left white
+    clui_line "[$bar] $percent%" left cyan
+    clui_footer
+}
+
+clui__notice() {
+    local type="${1:-INFO}" message="${2-}" prefix='[INFO]' color=cyan previous_plain
+    case "$type" in
+        SUCCESS|success|OK|ok) prefix='[OK]'; color=green ;;
+        WARN|warn|WARNING|warning|AVISO) prefix='[AVISO]'; color=yellow ;;
+        ERROR|error) prefix='[ERROR]'; color=red ;;
+        PROMPT|prompt) prefix='[>]'; color=yellow ;;
+        EXIT|exit) prefix='[SALIR]'; color=green ;;
+    esac
+    clui_geometry
+    previous_plain=$CLUI_PLAIN
+    CLUI_PLAIN=1
+    clui_line "$prefix $message" left "$color"
+    CLUI_PLAIN=$previous_plain
+    return 0
+}
+
+clui_notice() {
+    case "${1:-INFO}" in
+        ERROR|error) clui__notice "$@" >&2 ;;
+        *) clui__notice "$@" ;;
+    esac
+}
+# END N3N3_CLARO_UI_V117
+# END_CLARO_UI_V117
+
+
+HCR_ROOT="/etc/n3n3-claro/hcr"
+HCR_CONF="$HCR_ROOT/hcr.conf"
+HCR_CERT_LOCAL="$HCR_ROOT/tls.crt"
+HCR_KEY_LOCAL="$HCR_ROOT/tls.key"
+HCR_BIN="/usr/local/bin/n3n3-hcr-server"
+HCR_SERVICE="n3n3-bhttp-custom.service"
+HCR_UNIT="/etc/systemd/system/$HCR_SERVICE"
+HCR_ASSET="n3n3-hcr-server-linux-amd64"
+HCR_CACHE="/usr/local/lib/n3n3-claro/assets"
+HCR_MARKER="N3N3_BHTTP_CUSTOM_OPTIMIZED_TURBO_V699"
+
+RED=$'\033[1;31m'; GREEN=$'\033[1;32m'; YELLOW=$'\033[1;33m'
+CYAN=$'\033[1;36m'; BLUE=$'\033[1;34m'; WHITE=$'\033[1;37m'
+DIM=$'\033[2;37m'; NC=$'\033[0m'
+
+
+msg(){ local kind="$1"; shift; clui_notice "$kind" "$*"; }
+
+need_root(){ [[ ${EUID:-$(id -u)} -eq 0 ]] || { msg ERROR "Ejecutá como root."; exit 1; }; }
+pause(){ read -r -p "Presioná ENTER para continuar..." _ || true; }
+clear_screen(){
+  # UI only: start this menu at the physical top, without previous menu history.
+  [[ -t 1 ]] || return 0
+  printf '\033[0m\033[?6l\033[r\033[H\033[2J\033[3J'
+}
+
+
+geometry(){ clui_geometry; HCR_WIDTH="$CLUI_INNER"; }
+line(){ clui_line "$1" left "${2:-$CLUI_WHITE}"; }
+row(){ clui_pair "${3:-$CLUI_CYAN}$1" "${3:-$CLUI_CYAN}$2"; }
+header(){ geometry; clui_header "BHTTP CUSTOM / HTTP CUSTOM" "N3N3-CLARO-PRO • By El-NeNe-Pro"; }
+footer(){ clui_footer; }
+separator(){ clui_separator; }
+
+valid_port(){ [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+valid_frame(){ [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 >= 1024 && 10#$1 <= 16384)); }
+valid_poll(){ [[ "$1" =~ ^[0-9]+(ms|s|m)$ ]]; }
+valid_transport(){ [[ "$1" == auto || "$1" == plain || "$1" == tls ]]; }
+valid_limit(){ [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 1048576)); }
+valid_stats(){ [[ "$1" == 0 || "$1" =~ ^[0-9]+(ms|s|m)$ ]]; }
+valid_memory(){ [[ "$1" == infinity || "$1" =~ ^[1-9][0-9]*[KMGTP]$ ]]; }
+valid_profile(){ [[ "$1" == optimized || "$1" == balanced || "$1" == turbo || "$1" == custom ]]; }
+
+profile_label(){
+  case "${HCR_PROFILE:-custom}" in
+    optimized) echo "OPTIMIZADO" ;;
+    balanced) echo "EQUILIBRADO ANTERIOR" ;;
+    turbo) echo "TURBO" ;;
+    *) echo "PERSONALIZADO" ;;
+  esac
+}
+
+profile_reconcile(){
+  if [[ "$HCR_TRANSPORT" == plain && "$HCR_MAX_DOWNLOAD_FRAME" == 4000 && "$HCR_DOWNLOAD_POLL_TIMEOUT" == 3s && "$HCR_MAX_CONNECTIONS" == 8192 && "$HCR_MAX_SESSIONS" == 512 && "$HCR_MAX_SESSIONS_PER_IP" == 256 && "$HCR_SESSION_STATS_INTERVAL" == 0 && "$HCR_LIMIT_NOFILE" == 1048576 && "$HCR_MEMORY_MAX" == infinity ]]; then
+    HCR_PROFILE=optimized
+  elif [[ "$HCR_TRANSPORT" == plain && "$HCR_MAX_DOWNLOAD_FRAME" == 4000 && "$HCR_DOWNLOAD_POLL_TIMEOUT" == 5s && "$HCR_MAX_CONNECTIONS" == 2048 && "$HCR_MAX_SESSIONS" == 32 && "$HCR_MAX_SESSIONS_PER_IP" == 16 && "$HCR_SESSION_STATS_INTERVAL" == 0 && "$HCR_LIMIT_NOFILE" == 1048576 && "$HCR_MEMORY_MAX" == infinity ]]; then
+    HCR_PROFILE=balanced
+  elif [[ "$HCR_TRANSPORT" == plain && "$HCR_MAX_DOWNLOAD_FRAME" == 2048 && "$HCR_DOWNLOAD_POLL_TIMEOUT" == 3s && "$HCR_MAX_CONNECTIONS" == 8192 && "$HCR_MAX_SESSIONS" == 1000 && "$HCR_MAX_SESSIONS_PER_IP" == 1000 && "$HCR_SESSION_STATS_INTERVAL" == 15s && "$HCR_LIMIT_NOFILE" == 65535 && "$HCR_MEMORY_MAX" == 1G ]]; then
+    HCR_PROFILE=turbo
+  else
+    HCR_PROFILE=custom
+  fi
+}
+
+profile_apply_values(){
+  case "$1" in
+    optimized)
+      HCR_PROFILE=optimized; HCR_TRANSPORT=plain
+      HCR_MAX_DOWNLOAD_FRAME=4000; HCR_DOWNLOAD_POLL_TIMEOUT=3s
+      HCR_MAX_CONNECTIONS=8192; HCR_MAX_SESSIONS=512; HCR_MAX_SESSIONS_PER_IP=256
+      HCR_SESSION_STATS_INTERVAL=0; HCR_LIMIT_NOFILE=1048576; HCR_MEMORY_MAX=infinity ;;
+    turbo)
+      HCR_PROFILE=turbo; HCR_TRANSPORT=plain
+      HCR_MAX_DOWNLOAD_FRAME=2048; HCR_DOWNLOAD_POLL_TIMEOUT=3s
+      HCR_MAX_CONNECTIONS=8192; HCR_MAX_SESSIONS=1000; HCR_MAX_SESSIONS_PER_IP=1000
+      HCR_SESSION_STATS_INTERVAL=15s; HCR_LIMIT_NOFILE=65535; HCR_MEMORY_MAX=1G ;;
+    *) return 1 ;;
+  esac
+}
+
+load_conf(){
+  local had_conf=0
+  HCR_PORT=8880
+  HCR_TRANSPORT=plain
+  HCR_TARGET="127.0.0.1:22"
+  HCR_PROFILE=balanced
+  HCR_MAX_DOWNLOAD_FRAME=4000
+  HCR_DOWNLOAD_POLL_TIMEOUT=5s
+  HCR_MAX_CONNECTIONS=2048
+  HCR_MAX_SESSIONS=32
+  HCR_MAX_SESSIONS_PER_IP=16
+  HCR_SESSION_STATS_INTERVAL=0
+  HCR_LIMIT_NOFILE=1048576
+  HCR_MEMORY_MAX=infinity
+  HCR_CERT="/etc/n3n3-claro/tls.crt"
+  HCR_KEY="/etc/n3n3-claro/tls.key"
+  if [[ -r "$HCR_CONF" ]]; then
+    had_conf=1
+    # Archivo creado por este módulo, propiedad root y modo 600.
+    # shellcheck disable=SC1090
+    source "$HCR_CONF" 2>/dev/null || true
+  fi
+  ((had_conf)) || profile_apply_values optimized
+  valid_port "${HCR_PORT:-}" || HCR_PORT=8880
+  valid_transport "${HCR_TRANSPORT:-}" || HCR_TRANSPORT=plain
+  [[ "${HCR_TARGET:-}" == "127.0.0.1:22" ]] || HCR_TARGET="127.0.0.1:22"
+  valid_profile "${HCR_PROFILE:-}" || HCR_PROFILE=custom
+  valid_frame "${HCR_MAX_DOWNLOAD_FRAME:-}" || HCR_MAX_DOWNLOAD_FRAME=4000
+  valid_poll "${HCR_DOWNLOAD_POLL_TIMEOUT:-}" || HCR_DOWNLOAD_POLL_TIMEOUT=5s
+  valid_limit "${HCR_MAX_CONNECTIONS:-}" || HCR_MAX_CONNECTIONS=2048
+  valid_limit "${HCR_MAX_SESSIONS:-}" || HCR_MAX_SESSIONS=32
+  valid_limit "${HCR_MAX_SESSIONS_PER_IP:-}" || HCR_MAX_SESSIONS_PER_IP=16
+  valid_stats "${HCR_SESSION_STATS_INTERVAL:-}" || HCR_SESSION_STATS_INTERVAL=0
+  valid_limit "${HCR_LIMIT_NOFILE:-}" || HCR_LIMIT_NOFILE=1048576
+  valid_memory "${HCR_MEMORY_MAX:-}" || HCR_MEMORY_MAX=infinity
+  ((10#$HCR_MAX_SESSIONS_PER_IP <= 10#$HCR_MAX_SESSIONS)) || HCR_MAX_SESSIONS_PER_IP="$HCR_MAX_SESSIONS"
+  profile_reconcile
+}
+
+save_conf(){
+  local tmp
+  mkdir -p "$HCR_ROOT" || return 1
+  tmp=$(mktemp "$HCR_ROOT/.hcr-conf.XXXXXX") || return 1
+  cat > "$tmp" <<EOF
+# $HCR_MARKER
+HCR_PORT=$HCR_PORT
+HCR_TRANSPORT=$HCR_TRANSPORT
+HCR_TARGET=127.0.0.1:22
+HCR_PROFILE=$HCR_PROFILE
+HCR_MAX_DOWNLOAD_FRAME=$HCR_MAX_DOWNLOAD_FRAME
+HCR_DOWNLOAD_POLL_TIMEOUT=$HCR_DOWNLOAD_POLL_TIMEOUT
+HCR_MAX_CONNECTIONS=$HCR_MAX_CONNECTIONS
+HCR_MAX_SESSIONS=$HCR_MAX_SESSIONS
+HCR_MAX_SESSIONS_PER_IP=$HCR_MAX_SESSIONS_PER_IP
+HCR_SESSION_STATS_INTERVAL=$HCR_SESSION_STATS_INTERVAL
+HCR_LIMIT_NOFILE=$HCR_LIMIT_NOFILE
+HCR_MEMORY_MAX=$HCR_MEMORY_MAX
+HCR_CERT=$HCR_CERT
+HCR_KEY=$HCR_KEY
+EOF
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$HCR_CONF"
+}
+
+detect_arch(){ case "$(uname -m)" in x86_64|amd64) echo amd64;; *) echo unsupported;; esac; }
+service_pid(){ systemctl show -p MainPID --value "$HCR_SERVICE" 2>/dev/null | tr -dc '0-9'; }
+service_active(){ systemctl is-active --quiet "$HCR_SERVICE" 2>/dev/null; }
+port_in_use(){ ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${1}$"; }
+listener_owned(){
+  local cg pid
+  cg=$(systemctl show -p ControlGroup --value "$HCR_SERVICE" 2>/dev/null)
+  [[ "$cg" == /* && "$cg" != / ]] || return 1
+  while read -r pid; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if awk -F: -v cg="$cg" '$3==cg || index($3,cg "/")==1 {found=1} END{exit found?0:1}' "/proc/$pid/cgroup" 2>/dev/null; then return 0; fi
+  done < <(ss -H -ltnp 2>/dev/null | awk -v want="$1" '{n=split($4,a,":");if(a[n]==want)print}' | grep -oE 'pid=[0-9]+' | cut -d= -f2)
+  return 1
+}
+port_busy_by_other(){ port_in_use "$1" && ! listener_owned "$1"; }
+
+next_free_port(){ echo 8880; }
+
+manager_url(){
+  local f url=""
+  for f in /etc/n3n3-claro-pro/license.conf /etc/N3N3/license.conf /etc/N3N3/license_client.conf; do
+    [[ -r "$f" ]] || continue
+    set +u
+    # shellcheck disable=SC1090
+    source "$f" 2>/dev/null || true
+    set -u
+    url="${N3CP_MANAGER_URL:-${N3N3_MANAGER_URL:-${N3N3_CLARO_MANAGER_URL:-}}}"
+    [[ -n "$url" ]] && { printf '%s' "${url%/}"; return; }
+  done
+  printf '%s' ""
+}
+
+verify_asset(){
+  local bin="$1" sha="$2" expected actual
+  [[ -s "$bin" && -s "$sha" ]] || return 1
+  expected=$(awk 'NR==1{print $1}' "$sha" 2>/dev/null)
+  actual=$(sha256sum "$bin" 2>/dev/null | awk '{print $1}')
+  [[ "$expected" =~ ^[0-9a-f]{64}$ && "$expected" == "$actual" ]]
+}
+
+
+# NENECORE_CLARO_V739: emit only authenticated dispatchers; no source downloads.
+nncore_install_launcher(){
+  local name="$1" dst="$2" tmp
+  mkdir -p "$(dirname "$dst")" || return 1
+  tmp=$(mktemp "$(dirname "$dst")/.nncore-launcher.XXXXXX") || return 1
+  if ! "${_NNCORE_EXE}" launcher "$name" > "$tmp" || ! bash -n "$tmp"; then rm -f "$tmp"; return 1; fi
+  chmod 0755 "$tmp" && mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+}
+
+fetch_asset(){
+  if [[ -n "${_NNCORE_EXE:-}" ]]; then nncore_install_launcher "IA_N3N3/claro/bin/$HCR_ASSET" "$HCR_BIN"; return $?; fi
+  local here candidate tmp sha_tmp mgr rel
+  mkdir -p "$HCR_ROOT" "$HCR_CACHE"
+  here=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+  tmp=$(mktemp "$HCR_ROOT/.hcr-bin.XXXXXX") || return 1
+  sha_tmp=$(mktemp "$HCR_ROOT/.hcr-sha.XXXXXX") || { rm -f "$tmp"; return 1; }
+  for candidate in \
+    "$HCR_CACHE/$HCR_ASSET" \
+    "/opt/n3n3-claro-pro/bin/$HCR_ASSET" \
+    "/etc/N3N3/local_update_bundle/IA_N3N3/claro/bin/$HCR_ASSET" \
+    "/opt/n3n3-manager/bundle/IA_N3N3/claro/bin/$HCR_ASSET" \
+    "$here/../IA_N3N3/claro/bin/$HCR_ASSET" "$here/bin/$HCR_ASSET"; do
+    [[ -s "$candidate" && -s "$candidate.sha256" ]] || continue
+    cp -f "$candidate" "$tmp" && cp -f "$candidate.sha256" "$sha_tmp" || continue
+    verify_asset "$tmp" "$sha_tmp" && break
+    : > "$tmp"; : > "$sha_tmp"
+  done
+  if ! verify_asset "$tmp" "$sha_tmp"; then
+    mgr=$(manager_url)
+    if [[ -n "$mgr" ]] && command -v curl >/dev/null 2>&1; then
+      for rel in "IA_N3N3/claro/bin/$HCR_ASSET" "n3n3-claro-pro/bin/$HCR_ASSET"; do
+        curl -kfsSL --connect-timeout 5 --max-time 120 "$mgr/dl/$rel?ts=$(date +%s)" -o "$tmp" 2>/dev/null || continue
+        curl -kfsSL --connect-timeout 5 --max-time 30 "$mgr/dl/$rel.sha256?ts=$(date +%s)" -o "$sha_tmp" 2>/dev/null || continue
+        verify_asset "$tmp" "$sha_tmp" && break
+      done
+    fi
+  fi
+  if ! verify_asset "$tmp" "$sha_tmp"; then
+    rm -f "$tmp" "$sha_tmp"
+    return 1
+  fi
+  install -m 0755 "$tmp" "$HCR_BIN.new.$$" && mv -f "$HCR_BIN.new.$$" "$HCR_BIN" || { rm -f "$tmp" "$sha_tmp" "$HCR_BIN.new.$$"; return 1; }
+  install -m 0755 "$tmp" "$HCR_CACHE/$HCR_ASSET" 2>/dev/null || true
+  install -m 0644 "$sha_tmp" "$HCR_CACHE/$HCR_ASSET.sha256" 2>/dev/null || true
+  rm -f "$tmp" "$sha_tmp"
+  return 0
+}
+
+ensure_cert(){
+  if [[ -s /etc/n3n3-claro/tls.crt && -s /etc/n3n3-claro/tls.key ]]; then
+    HCR_CERT="/etc/n3n3-claro/tls.crt"; HCR_KEY="/etc/n3n3-claro/tls.key"; return 0
+  fi
+  command -v openssl >/dev/null 2>&1 || { msg ERROR "Falta openssl para transporte $HCR_TRANSPORT."; return 1; }
+  mkdir -p "$HCR_ROOT"
+  if [[ ! -s "$HCR_CERT_LOCAL" || ! -s "$HCR_KEY_LOCAL" ]]; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+      -keyout "$HCR_KEY_LOCAL" -out "$HCR_CERT_LOCAL" -subj "/CN=N3N3-BHTTP-CUSTOM" >/dev/null 2>&1 || return 1
+  fi
+  chmod 600 "$HCR_KEY_LOCAL"; chmod 644 "$HCR_CERT_LOCAL"
+  HCR_CERT="$HCR_CERT_LOCAL"; HCR_KEY="$HCR_KEY_LOCAL"
+}
+
+execstart(){
+  local cmd
+  cmd="$HCR_BIN --listen :$HCR_PORT --target 127.0.0.1:22 --transport $HCR_TRANSPORT"
+  if [[ "$HCR_TRANSPORT" == auto || "$HCR_TRANSPORT" == tls ]]; then
+    cmd+=" --tls-cert $HCR_CERT --tls-key $HCR_KEY"
+  fi
+  cmd+=" --max-download-frame $HCR_MAX_DOWNLOAD_FRAME --download-poll-timeout $HCR_DOWNLOAD_POLL_TIMEOUT"
+  cmd+=" --max-connections $HCR_MAX_CONNECTIONS --max-sessions $HCR_MAX_SESSIONS --max-sessions-per-ip $HCR_MAX_SESSIONS_PER_IP"
+  [[ "$HCR_SESSION_STATS_INTERVAL" == 0 ]] || cmd+=" --session-stats-interval $HCR_SESSION_STATS_INTERVAL"
+  printf '%s' "$cmd"
+}
+
+render_unit(){
+  local tmp memory_line="" caps=$'CapabilityBoundingSet=\nAmbientCapabilities='
+  ((10#$HCR_PORT < 1024)) && caps=$'CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE'
+  [[ "$HCR_MEMORY_MAX" == infinity ]] || memory_line="MemoryMax=$HCR_MEMORY_MAX"
+  tmp=$(mktemp "$HCR_ROOT/.n3n3-bhttp-custom.XXXXXX.service") || return 1
+  cat > "$tmp" <<EOF
+[Unit]
+Description=N3N3 BHTTP Custom HCR - puerto $HCR_PORT
+After=network-online.target ssh.service sshd.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=$(execstart)
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+KillMode=mixed
+LimitNOFILE=$HCR_LIMIT_NOFILE
+TasksMax=infinity
+$memory_line
+NoNewPrivileges=true
+$caps
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/n3n3
+ProtectHome=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+MemoryDenyWriteExecute=false
+LimitCORE=0
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=n3n3-bhttp-custom
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$tmp"
+  if command -v systemd-analyze >/dev/null 2>&1; then
+    systemd-analyze verify "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+  fi
+  mv -f "$tmp" "$HCR_UNIT"
+  systemctl daemon-reload >/dev/null 2>&1 || return 1
+}
+
+read_value(){
+  local prompt="$1" default="$2" value
+  read -r -p "$prompt [$default]: " value || return 1
+  printf '%s' "${value:-$default}"
+}
+
+claro_control(){
+  local c here
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  for c in "${N3N3_CLARO_CONTROL:-}" "$here/n3n3_claro_menu" /usr/local/bin/n3n3-claro-menu /bin/n3n3_claro_menu; do
+    [[ -n "$c" && -f "$c" ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+prepare_port(){
+  local control
+  valid_port "$1" || { msg ERROR "Puerto inválido."; return 1; }
+  ss -H -ltnp >/dev/null 2>&1 || { msg ERROR "No pude consultar los puertos TCP."; return 1; }
+  port_busy_by_other "$1" || return 0
+  control=$(claro_control) || { msg ERROR "Actualizá el menú Claro para revisar este puerto."; return 1; }
+  bash "$control" --prepare-port "$1"
+}
+
+watch_control(){
+  local control
+  control=$(claro_control) || return 1
+  bash "$control" "$@"
+}
+
+install_server(){
+  need_root
+  command -v systemctl >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 || { msg ERROR "Faltan systemctl, ss o sha256sum."; pause; return 1; }
+  [[ "$(detect_arch)" == amd64 ]] || { msg ERROR "El binario recibido de HTTP Custom solo soporta VPS amd64/x86_64."; pause; return 1; }
+  load_conf
+  local suggested port transport frame poll backup was_active=0 was_enabled=0
+  suggested="$HCR_PORT"; [[ -f "$HCR_CONF" ]] || suggested=$(next_free_port)
+  clear_screen; header
+  line "ACTIVAR CUSTOM HCR • PASO A PASO" "$CYAN"
+  line "Motor opcional HCR -> SSH local 127.0.0.1:22." "$WHITE"
+  line "No reemplaza Proxy N3BHTTP ni UDP Gateway." "$GREEN"
+  line "Transportes: auto, plain o tls. Puerto recomendado: 8880." "$DIM"
+  footer
+  port=$(read_value "Puerto Custom HCR" "$suggested") || return 0
+  prepare_port "$port" || return 0
+  valid_port "$port" || { msg ERROR "Puerto inválido."; pause; return 1; }
+  transport=$(read_value "Transporte auto/plain/tls" "$HCR_TRANSPORT") || return 0
+  valid_transport "$transport" || { msg ERROR "Transporte inválido."; pause; return 1; }
+  frame=$(read_value "Max download frame" "$HCR_MAX_DOWNLOAD_FRAME") || return 0
+  valid_frame "$frame" || { msg ERROR "Frame inválido (1024..16384; límite del protocolo HCR)."; pause; return 1; }
+  poll=$(read_value "Download poll timeout" "$HCR_DOWNLOAD_POLL_TIMEOUT") || return 0
+  valid_poll "$poll" || { msg ERROR "Timeout inválido. Ejemplos: 500ms, 8s, 1m."; pause; return 1; }
+  if port_busy_by_other "$port"; then
+    msg ERROR "El puerto $port está ocupado por otro servicio. No se detuvo ni modificó ese proceso."
+    ss -H -ltnp "sport = :$port" 2>/dev/null || true
+    pause; return 1
+  fi
+  if [[ -f "$HCR_CONF" && "$port" == "$HCR_PORT" && "$transport" == "$HCR_TRANSPORT" && "$frame" == "$HCR_MAX_DOWNLOAD_FRAME" && "$poll" == "$HCR_DOWNLOAD_POLL_TIMEOUT" ]] && service_active && listener_owned "$HCR_PORT"; then
+    systemctl enable "$HCR_SERVICE" >/dev/null 2>&1 || true
+    watch_control --watch-track "$HCR_SERVICE" "$HCR_PORT" || msg INFO "Revisá la supervisión desde el menú Claro."
+    msg OK "Custom HCR ya está activo en $HCR_PORT. Se conserva el perfil $(profile_label)."
+    watch_control --guided-udp || { msg INFO "Continuá en [05] UDP GATEWAY, recomendado 7400."; pause; }
+    return 0
+  fi
+  mkdir -p "$HCR_ROOT"
+  backup=$(mktemp -d "$HCR_ROOT/.activation-backup.XXXXXX") || return 1
+  [[ ! -f "$HCR_CONF" ]] || cp -p "$HCR_CONF" "$backup/conf"
+  [[ ! -f "$HCR_UNIT" ]] || cp -p "$HCR_UNIT" "$backup/unit"
+  [[ ! -f "$HCR_BIN" ]] || cp -p "$HCR_BIN" "$backup/bin"
+  service_active && was_active=1
+  systemctl is-enabled --quiet "$HCR_SERVICE" 2>/dev/null && was_enabled=1
+  msg INFO "Verificando e instalando el binario opcional..."
+  watch_control --watch-forget "$HCR_SERVICE" || true
+  if ! fetch_asset; then
+    msg ERROR "No se pudo obtener $HCR_ASSET o su SHA-256 no coincide."
+    ((was_active && was_enabled)) && watch_control --watch-track "$HCR_SERVICE" "$HCR_PORT" || true
+    rm -rf "$backup"; pause; return 1
+  fi
+  HCR_PORT=$((10#$port)); HCR_TRANSPORT="$transport"; HCR_MAX_DOWNLOAD_FRAME=$((10#$frame)); HCR_DOWNLOAD_POLL_TIMEOUT="$poll"
+  profile_reconcile
+  if [[ "$HCR_TRANSPORT" == auto || "$HCR_TRANSPORT" == tls ]]; then
+    ensure_cert || { msg ERROR "No se pudo preparar el certificado TLS."; rollback_activation "$backup" "$was_active" "$was_enabled"; pause; return 1; }
+  fi
+  save_conf || { msg ERROR "No se pudo guardar la configuración."; rollback_activation "$backup" "$was_active" "$was_enabled"; pause; return 1; }
+  render_unit || { msg ERROR "No se pudo generar una unidad systemd válida."; rollback_activation "$backup" "$was_active" "$was_enabled"; pause; return 1; }
+  systemctl enable "$HCR_SERVICE" >/dev/null 2>&1 || { msg ERROR "No pude habilitar el inicio automático."; rollback_activation "$backup" "$was_active" "$was_enabled"; pause; return 1; }
+  systemctl reset-failed "$HCR_SERVICE" >/dev/null 2>&1 || true
+  if ! systemctl restart "$HCR_SERVICE"; then
+    msg ERROR "El servicio no pudo iniciar. La configuración quedó guardada."
+    systemctl status "$HCR_SERVICE" --no-pager -l 2>/dev/null | tail -20 || true
+    rollback_activation "$backup" "$was_active" "$was_enabled"
+    pause; return 1
+  fi
+  sleep 2
+  if ! service_active || ! listener_owned "$HCR_PORT"; then
+    msg ERROR "Systemd inició, pero BHTTP Custom no quedó escuchando en $HCR_PORT."
+    systemctl status "$HCR_SERVICE" --no-pager -l 2>/dev/null | tail -20 || true
+    rollback_activation "$backup" "$was_active" "$was_enabled"
+    pause; return 1
+  fi
+  msg OK "BHTTP Custom activo en TCP $HCR_PORT ($HCR_TRANSPORT)."
+  rm -rf "$backup"
+  watch_control --watch-track "$HCR_SERVICE" "$HCR_PORT" || msg INFO "Revisá la supervisión desde el menú Claro."
+  msg INFO "Inicio automático de HCR habilitado al reiniciar la VPS."
+  msg INFO "Perfil de rendimiento: $(profile_label)."
+  msg INFO "TCP $HCR_PORT debe estar permitido también en el firewall del proveedor."
+  watch_control --guided-udp || { msg INFO "Continuá en [05] UDP GATEWAY, recomendado 7400."; pause; }
+}
+
+rollback_activation(){
+  local backup="$1" was_active="$2" was_enabled="$3" pair dst name
+  systemctl stop "$HCR_SERVICE" >/dev/null 2>&1 || true
+  for name in conf unit bin; do
+    case "$name" in conf) dst="$HCR_CONF" ;; unit) dst="$HCR_UNIT" ;; bin) dst="$HCR_BIN" ;; esac
+    if [[ -f "$backup/$name" ]]; then
+      cp -p "$backup/$name" "$dst.rollback.$$" && mv -f "$dst.rollback.$$" "$dst" || { msg ERROR "No pude restaurar $dst; copia conservada en $backup."; return 1; }
+    else
+      rm -f "$dst"
+    fi
+  done
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if ((was_enabled)); then systemctl enable "$HCR_SERVICE" >/dev/null 2>&1 || true; else systemctl disable "$HCR_SERVICE" >/dev/null 2>&1 || true; fi
+  load_conf
+  if ((was_active)); then
+    if systemctl start "$HCR_SERVICE" >/dev/null 2>&1; then
+      watch_control --watch-track "$HCR_SERVICE" "$HCR_PORT" || true
+    else
+      msg ERROR "La configuración se restauró, pero el servicio requiere revisión. Copia: $backup"
+      return 1
+    fi
+  fi
+  rm -rf "$backup"
+  msg INFO "Configuración y estado previo de HCR restaurados."
+}
+
+status_short(){
+  load_conf
+  if [[ ! -f "$HCR_CONF" ]]; then echo "NO INSTALADO"; return; fi
+  if [[ ! -x "$HCR_BIN" ]]; then echo "CONFIGURADO / SIN BINARIO"; return; fi
+  if service_active && listener_owned "$HCR_PORT"; then echo "ON :$HCR_PORT/$HCR_TRANSPORT"; else echo "OFF :$HCR_PORT/$HCR_TRANSPORT"; fi
+}
+
+service_action(){
+  local action="$1"
+  need_root; load_conf
+  [[ -f "$HCR_CONF" && -x "$HCR_BIN" ]] || { msg ERROR "BHTTP Custom no está instalado."; return 1; }
+  case "$action" in
+    stop)
+      watch_control --watch-forget "$HCR_SERVICE" || true
+      systemctl disable --now "$HCR_SERVICE" >/dev/null 2>&1
+      return $? ;;
+    start|restart) ;;
+    *) return 1 ;;
+  esac
+  prepare_port "$HCR_PORT" || return 1
+  watch_control --watch-forget "$HCR_SERVICE" || true
+  render_unit || return 1
+  systemctl enable "$HCR_SERVICE" >/dev/null 2>&1 || return 1
+  systemctl reset-failed "$HCR_SERVICE" >/dev/null 2>&1 || true
+  systemctl "$action" "$HCR_SERVICE" >/dev/null 2>&1 || return 1
+  local i
+  for ((i=0;i<10;i++)); do
+    if service_active && listener_owned "$HCR_PORT"; then
+      watch_control --watch-track "$HCR_SERVICE" "$HCR_PORT" || msg INFO "Revisá la supervisión desde el menú Claro."
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+profile_menu(){
+  need_root; load_conf
+  clear_screen; header
+  line "PERFIL DE VELOCIDAD BHTTP CUSTOM" "$CYAN"
+  line "Actual: $(profile_label) | Frame $HCR_MAX_DOWNLOAD_FRAME" "$GREEN"
+  separator
+  line "[01] OPTIMIZADO  • recomendado / menor espera" "$GREEN"
+  line "     Plain | Frame 4000 | Poll 3s" "$DIM"
+  line "     8192 conexiones | 512 sesiones | 256 por IP" "$DIM"
+  line "[02] TURBO       • alta concurrencia" "$YELLOW"
+  line "     Plain | Frame 2048 | Poll 3s" "$DIM"
+  line "     8192 conexiones | 1000 sesiones / IP" "$DIM"
+  line "[00] CANCELAR" "$WHITE"
+  footer
+  local op selected old_profile old_transport old_frame old_poll old_connections old_sessions old_per_ip old_stats old_nofile old_memory was_active=0
+  read -r -p "Perfil: " op || op=0
+  case "$op" in
+    1|01) selected=optimized ;;
+    2|02) selected=turbo ;;
+    0|00) return 0 ;;
+    *) msg ERROR "Perfil inválido."; pause; return 1 ;;
+  esac
+  old_profile="$HCR_PROFILE"; old_transport="$HCR_TRANSPORT"
+  old_frame="$HCR_MAX_DOWNLOAD_FRAME"; old_poll="$HCR_DOWNLOAD_POLL_TIMEOUT"
+  old_connections="$HCR_MAX_CONNECTIONS"; old_sessions="$HCR_MAX_SESSIONS"
+  old_per_ip="$HCR_MAX_SESSIONS_PER_IP"
+  old_stats="$HCR_SESSION_STATS_INTERVAL"; old_nofile="$HCR_LIMIT_NOFILE"; old_memory="$HCR_MEMORY_MAX"
+  service_active && was_active=1
+  profile_apply_values "$selected" || return 1
+  if ! save_conf; then
+    msg ERROR "No se pudo guardar el perfil."; pause; return 1
+  fi
+  if [[ -x "$HCR_BIN" ]]; then
+    if ! render_unit || { ((was_active)) && ! systemctl restart "$HCR_SERVICE" >/dev/null 2>&1; }; then
+      HCR_PROFILE="$old_profile"; HCR_TRANSPORT="$old_transport"
+      HCR_MAX_DOWNLOAD_FRAME="$old_frame"; HCR_DOWNLOAD_POLL_TIMEOUT="$old_poll"
+      HCR_MAX_CONNECTIONS="$old_connections"; HCR_MAX_SESSIONS="$old_sessions"
+      HCR_MAX_SESSIONS_PER_IP="$old_per_ip"
+      HCR_SESSION_STATS_INTERVAL="$old_stats"; HCR_LIMIT_NOFILE="$old_nofile"; HCR_MEMORY_MAX="$old_memory"
+      save_conf >/dev/null 2>&1 || true
+      render_unit >/dev/null 2>&1 || true
+      ((was_active)) && systemctl restart "$HCR_SERVICE" >/dev/null 2>&1 || true
+      msg ERROR "El perfil no pudo aplicarse. Se restauró la configuración anterior."
+      pause; return 1
+    fi
+    if ((was_active)); then
+      sleep 2
+      if ! service_active || ! listener_owned "$HCR_PORT"; then
+        HCR_PROFILE="$old_profile"; HCR_TRANSPORT="$old_transport"
+        HCR_MAX_DOWNLOAD_FRAME="$old_frame"; HCR_DOWNLOAD_POLL_TIMEOUT="$old_poll"
+        HCR_MAX_CONNECTIONS="$old_connections"; HCR_MAX_SESSIONS="$old_sessions"
+        HCR_MAX_SESSIONS_PER_IP="$old_per_ip"
+        HCR_SESSION_STATS_INTERVAL="$old_stats"; HCR_LIMIT_NOFILE="$old_nofile"; HCR_MEMORY_MAX="$old_memory"
+        save_conf >/dev/null 2>&1 || true
+        render_unit >/dev/null 2>&1 || true
+        systemctl restart "$HCR_SERVICE" >/dev/null 2>&1 || true
+        msg ERROR "El servicio no quedó estable. Se restauró el perfil anterior."
+        pause; return 1
+      fi
+    fi
+  fi
+  msg OK "Perfil $(profile_label) guardado correctamente."
+  if ((was_active)); then msg INFO "Solo se reinició $HCR_SERVICE."; else msg INFO "Se aplicará al iniciar BHTTP Custom."; fi
+  pause
+}
+
+details(){
+  load_conf; clear_screen; header
+  line "Estado: $(status_short)" "$GREEN"
+  line "Servicio: $HCR_SERVICE" "$WHITE"
+  line "Destino interno: 127.0.0.1:22" "$WHITE"
+  line "Perfil: $(profile_label) | Conexiones: $HCR_MAX_CONNECTIONS" "$GREEN"
+  line "Sesiones: $HCR_MAX_SESSIONS | Por IP: $HCR_MAX_SESSIONS_PER_IP" "$WHITE"
+  line "Transporte: $HCR_TRANSPORT | Frame: $HCR_MAX_DOWNLOAD_FRAME | Poll: $HCR_DOWNLOAD_POLL_TIMEOUT" "$DIM"
+  line "Stats: $HCR_SESSION_STATS_INTERVAL | NOFILE: $HCR_LIMIT_NOFILE | Memoria: $HCR_MEMORY_MAX" "$DIM"
+  line "Config: $HCR_CONF" "$DIM"
+  footer
+  echo; echo "ExecStart:"; execstart; echo; echo
+  systemctl status "$HCR_SERVICE" --no-pager -l 2>/dev/null | head -24 || true
+  pause
+}
+
+logs(){ journalctl -u "$HCR_SERVICE" -n 100 --no-pager 2>/dev/null || true; pause; }
+
+uninstall_server(){
+  local force="${1:-}" answer=""
+  need_root
+  if [[ "$force" != --yes ]]; then read -r -p "Escribí ELIMINAR para quitar BHTTP Custom: " answer; [[ "$answer" == ELIMINAR ]] || return 0; fi
+  watch_control --watch-forget "$HCR_SERVICE" || true
+  systemctl disable --now "$HCR_SERVICE" >/dev/null 2>&1 || true
+  rm -f "$HCR_UNIT" "$HCR_BIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed "$HCR_SERVICE" >/dev/null 2>&1 || true
+  msg OK "BHTTP Custom desinstalado. Configuración conservada en $HCR_ROOT."
+  [[ "$force" == --yes ]] || pause
+}
+
+repair_service(){
+  need_root; load_conf
+  [[ -f "$HCR_CONF" && -x "$HCR_BIN" ]] || return 0
+  local enabled=0
+  systemctl is-enabled --quiet "$HCR_SERVICE" 2>/dev/null && enabled=1
+  render_unit || return 1
+  if ((enabled)); then systemctl reset-failed "$HCR_SERVICE" >/dev/null 2>&1 || true; systemctl restart "$HCR_SERVICE" >/dev/null 2>&1 || return 1; fi
+}
+
+menu(){
+  need_root
+  while true; do
+    clear_screen; header
+    line "Estado: $(status_short)" "$GREEN"
+    line "Motor independiente para configuraciones HTTP Custom/HCR." "$WHITE"
+    line "No toca N3BHTTP, Proxy Claro, UDPGW, SSH ni usuarios." "$DIM"
+    separator
+    line "[01] ACTIVAR HCR • GUIADO 8880" "$CYAN"
+    row "[02] INICIAR" "[03] DETENER" "$WHITE"
+    row "[04] REINICIAR" "[05] EDITAR CONFIGURACION" "$WHITE"
+    row "[06] PERFIL DE VELOCIDAD" "[07] ESTADO / EXECSTART" "$GREEN"
+    row "[08] VER LOGS" "[09] DESINSTALAR" "$YELLOW"
+    line "[00] VOLVER" "$GREEN"
+    footer
+    local op
+    read -r -p "Opción: " op || op=0
+    case "$op" in
+      1|01|5|05) install_server ;;
+      2|02) service_action start && msg OK "BHTTP Custom iniciado." || msg ERROR "No se pudo iniciar."; pause ;;
+      3|03) service_action stop && msg OK "BHTTP Custom detenido." || msg ERROR "No se pudo detener."; pause ;;
+      4|04) service_action restart && msg OK "BHTTP Custom reiniciado." || msg ERROR "No se pudo reiniciar."; pause ;;
+      6|06) profile_menu ;;
+      7|07) details ;;
+      8|08) logs ;;
+      9|09) uninstall_server ;;
+      0|00) return 0 ;;
+      *) msg ERROR "Opción inválida."; sleep 1 ;;
+    esac
+  done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+case "${1:-}" in
+  --status-short) status_short ;;
+  --status) details ;;
+  --repair-service) repair_service ;;
+  --service-action) service_action "${2:-}" ;;
+  --uninstall) uninstall_server "${2:-}" ;;
+  *) menu ;;
+esac
+fi
